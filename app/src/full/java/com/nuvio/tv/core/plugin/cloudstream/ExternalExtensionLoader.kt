@@ -24,9 +24,11 @@ import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 import java.util.zip.ZipFile
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.concurrent.withLock
 
 private const val TAG = "ExtExtensionLoader"
 
@@ -166,6 +168,30 @@ private class ReflectivePluginWrapper(private val foreignInstance: Any) : Plugin
 private const val MAX_DEX_SIZE = 10 * 1024 * 1024L // 10MB max per .cs3 file
 
 /**
+ * Removes the providers and extractors an extension added to the CloudStream library's global
+ * lists: instances of classes from its [classLoader], and the [ownInstances] its plugin
+ * registered. Those lists live for the whole process, so anything left in them keeps the
+ * extension's class loader and its in-memory copy of the dex alive.
+ */
+internal fun unregisterExtensionGlobals(
+    classLoader: ClassLoader,
+    ownInstances: Collection<Any>,
+    extractors: MutableList<ExtractorApi> = extractorApis
+) {
+    val own = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Any, Boolean>())
+    own.addAll(ownInstances)
+    fun registeredBy(instance: Any) = instance.javaClass.classLoader === classLoader || instance in own
+
+    synchronized(extractors) {
+        extractors.removeAll { registeredBy(it) }
+    }
+    APIHolder.apis.filter { registeredBy(it) }.forEach { APIHolder.removePluginMapping(it) }
+    synchronized(APIHolder.allProviders) {
+        APIHolder.allProviders.removeAll { registeredBy(it) }
+    }
+}
+
+/**
  * Manages downloading, loading, and caching of DEX-based external extensions (.cs3 files).
  */
 @Singleton
@@ -180,11 +206,34 @@ class ExternalExtensionLoader @Inject constructor(
         .followRedirects(true)
         .build()
 
-    /** Cache of loaded MainAPI instances by scraper ID */
-    private val apiCache = ConcurrentHashMap<String, MainAPI>()
+    /**
+     * One loaded .cs3 file: its class loader and the plugin instance whose load() already ran.
+     * The extractor preload, the API lookup and the diagnostics path all share it, so each
+     * extension is loaded once per process. Every load registers its providers and extractors
+     * in the CloudStream library's global lists, which keeps that load's class loader and
+     * in-memory copy of the dex alive for the rest of the process.
+     */
+    private class LoadedExtension(
+        val classLoader: DexClassLoader,
+        val plugin: Plugin?,
+        val loadFailure: Throwable?
+    ) {
+        /** MainAPIs resolved for this extension (may be empty); null until first resolved. */
+        @Volatile
+        var apis: List<MainAPI>? = null
+    }
 
-    /** Cache of loaded class loaders by scraper ID */
-    private val classLoaderCache = ConcurrentHashMap<String, DexClassLoader>()
+    /** Loaded extensions by scraper ID */
+    private val loadedExtensions = ConcurrentHashMap<String, LoadedExtension>()
+
+    /** Loads replaced by a re-download; unregistered when the new file is loaded. */
+    private val evictedExtensions = ConcurrentHashMap<String, LoadedExtension>()
+
+    /** Per scraper ID locks, so one extension is never loaded twice at the same time. */
+    private val loadLocks = ConcurrentHashMap<String, ReentrantLock>()
+
+    private fun loadLock(scraperId: String): ReentrantLock =
+        loadLocks.computeIfAbsent(scraperId) { ReentrantLock() }
 
     /** Tracks which scraper IDs have already been scanned for extractors */
     private val extractorPreloadedIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
@@ -198,6 +247,68 @@ class ExternalExtensionLoader @Inject constructor(
     /** Sanitize scraper ID for use as a filename (colons are not safe on all filesystems). */
     private fun safeFileName(scraperId: String): String =
         scraperId.replace(':', '_').replace('/', '_')
+
+    /**
+     * Returns the loaded extension for [scraperId], creating its class loader and running
+     * the plugin's load() only the first time.
+     */
+    private fun loadedExtension(scraperId: String, dexFile: File): LoadedExtension {
+        loadedExtensions[scraperId]?.let { return it }
+        return loadLock(scraperId).withLock {
+            loadedExtensions[scraperId] ?: run {
+                // The file was downloaded again: drop the old copy's registrations now that
+                // the new copy is about to add its own.
+                evictedExtensions.remove(scraperId)?.let { unregisterGlobals(it) }
+
+                val classLoader = DexClassLoader(
+                    dexFile.absolutePath,
+                    codeCacheDir.absolutePath,
+                    null,
+                    context.classLoader
+                )
+                val plugin = findAndLoadPlugin(classLoader, dexFile)
+                var loadFailure: Throwable? = null
+                if (plugin != null) {
+                    // Ensure global stubs are initialized for extensions
+                    AcraApplication.context = context
+                    extractorRegistry.installGlobal()
+
+                    // Call load() to trigger registerMainAPI() calls.
+                    // Dispatch on Context so plugins that override load(Context) — upstream's
+                    // primary overload — get their impl invoked. Plugins that only override
+                    // load(Activity?) or no-arg load() still work: stub's load(Context) casts
+                    // the arg to Activity? and chains through.
+                    val activity = AcraApplication.getActivity()
+                    try {
+                        plugin.load((activity as Context?) ?: context)
+                    } catch (e: Exception) {
+                        loadFailure = e
+                        Log.w(TAG, "plugin.load() threw (partial load, ${plugin.registeredMainAPIs.size} APIs so far): ${e.message}", e)
+                    } catch (e: Error) {
+                        loadFailure = e
+                        val missingClass = extractMissingClassName(e)
+                        if (missingClass != null) {
+                            Log.w(TAG, "plugin.load() MISSING CLASS: $missingClass (${plugin.registeredMainAPIs.size} APIs so far)", e)
+                        } else {
+                            Log.w(TAG, "plugin.load() linkage error (partial load, ${plugin.registeredMainAPIs.size} APIs so far): ${e.message}", e)
+                        }
+                    }
+                }
+                LoadedExtension(classLoader, plugin, loadFailure).also {
+                    loadedExtensions[scraperId] = it
+                }
+            }
+        }
+    }
+
+    /** Removes what [extension] added to the CloudStream library's global lists. */
+    private fun unregisterGlobals(extension: LoadedExtension) {
+        val plugin = extension.plugin
+        unregisterExtensionGlobals(
+            extension.classLoader,
+            plugin?.let { it.registeredMainAPIs + it.registeredExtractorAPIs }.orEmpty()
+        )
+    }
 
     /**
      * Download a .cs3 DEX file for the given scraper.
@@ -267,8 +378,9 @@ class ExternalExtensionLoader @Inject constructor(
      * Load a .cs3 DEX file and return the MainAPI instance(s) registered by the plugin.
      */
     fun loadExtension(scraperId: String): List<MainAPI> {
-        // Check cache first
-        apiCache[scraperId]?.let { return listOf(it) }
+        // Check cache first (also holds an empty result, so an extension without APIs is not
+        // loaded again on every search)
+        loadedExtensions[scraperId]?.apis?.let { return it }
         com.nuvio.tv.core.runtime.PluginRuntimeHooks.ensureCloudstreamInitialized()
 
         val dexFile = File(extensionsDir, "${safeFileName(scraperId)}.cs3")
@@ -280,14 +392,12 @@ class ExternalExtensionLoader @Inject constructor(
         // Ensure DEX file is read-only (fix for existing downloads on API 28+)
         ensureDexReadOnly(dexFile)
 
+        val lock = loadLock(scraperId)
+        lock.lock()
         return try {
-            val classLoader = DexClassLoader(
-                dexFile.absolutePath,
-                codeCacheDir.absolutePath,
-                null,
-                context.classLoader
-            )
-            classLoaderCache[scraperId] = classLoader
+            val extension = loadedExtension(scraperId, dexFile)
+            extension.apis?.let { return it }
+            val classLoader = extension.classLoader
 
             // Check for critical class shadowing
             try {
@@ -306,34 +416,12 @@ class ExternalExtensionLoader @Inject constructor(
                 }
             } catch (_: Exception) {}
 
-            // Find and instantiate the plugin class
-            val plugin = findAndLoadPlugin(classLoader, dexFile)
+            // The plugin was instantiated and its load() ran in loadedExtension()
+            val plugin = extension.plugin
             if (plugin == null) {
                 Log.e(TAG, "No @CloudstreamPlugin class found in $scraperId")
+                extension.apis = emptyList()
                 return emptyList()
-            }
-
-            // Ensure global stubs are initialized for extensions
-            AcraApplication.context = context
-            extractorRegistry.installGlobal()
-
-            // Call load() to trigger registerMainAPI() calls.
-            // Dispatch on Context so plugins that override load(Context) — upstream's
-            // primary overload — get their impl invoked. Plugins that only override
-            // load(Activity?) or no-arg load() still work: stub's load(Context) casts
-            // the arg to Activity? and chains through.
-            val activity = AcraApplication.getActivity()
-            try {
-                plugin.load((activity as Context?) ?: context)
-            } catch (e: Exception) {
-                Log.w(TAG, "plugin.load() threw (partial load, ${plugin.registeredMainAPIs.size} APIs so far): ${e.message}", e)
-            } catch (e: Error) {
-                val missingClass = extractMissingClassName(e)
-                if (missingClass != null) {
-                    Log.w(TAG, "plugin.load() MISSING CLASS: $missingClass (${plugin.registeredMainAPIs.size} APIs so far)", e)
-                } else {
-                    Log.w(TAG, "plugin.load() linkage error (partial load, ${plugin.registeredMainAPIs.size} APIs so far): ${e.message}", e)
-                }
             }
 
             // Register any extractors the plugin provides
@@ -399,14 +487,7 @@ class ExternalExtensionLoader @Inject constructor(
                 }
             }
 
-            apis.forEach { api ->
-                apiCache["$scraperId:${api.name}"] = api
-            }
-
-            // Also cache the first API under the plain scraper ID
-            if (apis.isNotEmpty()) {
-                apiCache[scraperId] = apis.first()
-            }
+            extension.apis = apis.toList()
 
             Log.d(TAG, "Loaded extension $scraperId: ${apis.size} providers (${apis.joinToString { it.name }})")
             apis
@@ -421,24 +502,21 @@ class ExternalExtensionLoader @Inject constructor(
                 Log.e(TAG, "Failed to load extension $scraperId (linkage error): ${e.message}", e)
             }
             emptyList()
+        } finally {
+            lock.unlock()
         }
     }
 
     /**
      * Get a cached MainAPI for the given scraper ID, loading if necessary.
      */
-    fun getApi(scraperId: String): MainAPI? {
-        return apiCache[scraperId] ?: run {
-            val apis = loadExtension(scraperId)
-            apis.firstOrNull()
-        }
-    }
+    fun getApi(scraperId: String): MainAPI? = loadExtension(scraperId).firstOrNull()
 
     /**
      * Load extension with diagnostic output.
      */
     fun loadExtensionWithDiagnostics(scraperId: String, diagnostics: TestDiagnostics): List<MainAPI> {
-        apiCache[scraperId]?.let {
+        loadedExtensions[scraperId]?.apis?.firstOrNull()?.let {
             diagnostics.addStep("MainAPI cached: ${it.name}")
             return listOf(it)
         }
@@ -454,15 +532,9 @@ class ExternalExtensionLoader @Inject constructor(
         // Ensure read-only
         ensureDexReadOnly(dexFile)
 
+        val lock = loadLock(scraperId)
+        lock.lock()
         return try {
-            val classLoader = DexClassLoader(
-                dexFile.absolutePath,
-                codeCacheDir.absolutePath,
-                null,
-                context.classLoader
-            )
-            classLoaderCache[scraperId] = classLoader
-
             val allClasses: List<String>
             try {
                 @Suppress("DEPRECATION")
@@ -479,27 +551,26 @@ class ExternalExtensionLoader @Inject constructor(
                 diagnostics.addStep("WARNING: DEX contains its own Plugin class!")
             }
 
-            val plugin = findAndLoadPlugin(classLoader, dexFile)
+            val extension = loadedExtension(scraperId, dexFile)
+            val classLoader = extension.classLoader
+            val plugin = extension.plugin
             if (plugin == null) {
                 diagnostics.addStep("No @CloudstreamPlugin found in DEX")
+                extension.apis = emptyList()
                 return emptyList()
             }
 
             val sameClass = plugin.javaClass.superclass == Plugin::class.java
             diagnostics.addStep("Plugin: ${plugin.javaClass.simpleName}, sameBaseClass=$sameClass, isWrapper=${plugin is ReflectivePluginWrapper}")
 
-            AcraApplication.context = context
-            extractorRegistry.installGlobal()
-
-            val activity = AcraApplication.getActivity()
-            try {
-                plugin.load((activity as Context?) ?: context)
-                diagnostics.addStep("load(Context): OK, ${plugin.registeredMainAPIs.size} APIs")
-            } catch (e: Exception) {
-                diagnostics.addStep("load() FAILED: ${e.javaClass.simpleName}: ${e.message?.take(120)}")
-            } catch (e: Error) {
-                val missing = extractMissingClassName(e)
-                diagnostics.addStep("load() ERROR: ${missing ?: e.message?.take(120)}")
+            // load() ran once in loadedExtension(); report its outcome
+            when (val e = extension.loadFailure) {
+                null -> diagnostics.addStep("load(Context): OK, ${plugin.registeredMainAPIs.size} APIs")
+                is Error -> {
+                    val missing = extractMissingClassName(e)
+                    diagnostics.addStep("load() ERROR: ${missing ?: e.message?.take(120)}")
+                }
+                else -> diagnostics.addStep("load() FAILED: ${e.javaClass.simpleName}: ${e.message?.take(120)}")
             }
 
             extractorRegistry.registerAll(plugin.registeredExtractorAPIs)
@@ -559,12 +630,7 @@ class ExternalExtensionLoader @Inject constructor(
                 }
             }
 
-            apis.forEach { api ->
-                apiCache["$scraperId:${api.name}"] = api
-            }
-            if (apis.isNotEmpty()) {
-                apiCache[scraperId] = apis.first()
-            }
+            extension.apis = apis.toList()
 
             apis
         } catch (e: Exception) {
@@ -574,6 +640,8 @@ class ExternalExtensionLoader @Inject constructor(
             val missing = extractMissingClassName(e)
             diagnostics.addStep("FAILED: ${missing ?: e.message?.take(200)}")
             emptyList()
+        } finally {
+            lock.unlock()
         }
     }
 
@@ -604,29 +672,16 @@ class ExternalExtensionLoader @Inject constructor(
             ensureDexReadOnly(dexFile)
 
             totalScanned++
+            val lock = loadLock(scraperId)
+            lock.lock()
             try {
-                val classLoader = classLoaderCache.getOrPut(scraperId) {
-                    DexClassLoader(
-                        dexFile.absolutePath,
-                        codeCacheDir.absolutePath,
-                        null,
-                        context.classLoader
-                    )
-                }
-
-                val plugin = findAndLoadPlugin(classLoader, dexFile)
-                if (plugin != null) {
-                    val activity = AcraApplication.getActivity()
-                    try {
-                        plugin.load((activity as Context?) ?: context)
-                    } catch (_: Exception) {
-                    } catch (_: Error) {
-                    }
-                    if (plugin.registeredExtractorAPIs.isNotEmpty()) {
-                        extractorRegistry.registerAll(plugin.registeredExtractorAPIs)
-                        totalExtractors += plugin.registeredExtractorAPIs.size
-                        continue
-                    }
+                val extension = loadedExtension(scraperId, dexFile)
+                val classLoader = extension.classLoader
+                val plugin = extension.plugin
+                if (plugin != null && plugin.registeredExtractorAPIs.isNotEmpty()) {
+                    extractorRegistry.registerAll(plugin.registeredExtractorAPIs)
+                    totalExtractors += plugin.registeredExtractorAPIs.size
+                    continue
                 }
 
                 @Suppress("DEPRECATION")
@@ -653,6 +708,8 @@ class ExternalExtensionLoader @Inject constructor(
                 Log.w(TAG, "ensureExtractorsLoaded: failed for $scraperId: ${e.message}")
             } catch (e: Error) {
                 Log.w(TAG, "ensureExtractorsLoaded: linkage error for $scraperId: ${e.message}")
+            } finally {
+                lock.unlock()
             }
         }
 
@@ -661,17 +718,27 @@ class ExternalExtensionLoader @Inject constructor(
     }
 
     fun deleteExtension(scraperId: String) {
-        apiCache.keys.filter { it.startsWith(scraperId) }.forEach { apiCache.remove(it) }
-        classLoaderCache.remove(scraperId)
-        extractorPreloadedIds.remove(scraperId)
-        File(extensionsDir, "${safeFileName(scraperId)}.cs3").delete()
+        loadLock(scraperId).withLock {
+            loadedExtensions.remove(scraperId)?.let { unregisterGlobals(it) }
+            evictedExtensions.remove(scraperId)?.let { unregisterGlobals(it) }
+            extractorPreloadedIds.remove(scraperId)
+            File(extensionsDir, "${safeFileName(scraperId)}.cs3").delete()
+        }
         Log.d(TAG, "Deleted extension $scraperId")
     }
 
+    /**
+     * Forgets the loaded copy of [scraperId] after its file was downloaded again, so the next
+     * use loads the new file. The old copy's providers and extractors stay registered until
+     * then (see [loadedExtension]), so searches running in between keep working.
+     */
     fun evictCache(scraperId: String) {
-        apiCache.keys.filter { it.startsWith(scraperId) }.forEach { apiCache.remove(it) }
-        classLoaderCache.remove(scraperId)
-        extractorPreloadedIds.remove(scraperId)
+        loadLock(scraperId).withLock {
+            loadedExtensions.remove(scraperId)?.let { evicted ->
+                evictedExtensions.put(scraperId, evicted)?.let { unregisterGlobals(it) }
+            }
+            extractorPreloadedIds.remove(scraperId)
+        }
     }
 
     /**

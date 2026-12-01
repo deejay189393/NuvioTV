@@ -992,6 +992,37 @@ class TmdbMetadataServiceTest {
         coVerify(exactly = 0) { api.getCollectionDetails(10, any(), "en") }
     }
 
+    @Test
+    fun `enrichment cache keeps only the most recently used titles`() = runTest {
+        val api = mockk<TmdbApi>()
+        val detailsCalls = mutableMapOf<Int, Int>()
+        coEvery { api.getMovieDetails(any(), any(), any()) } answers {
+            val id = firstArg<Int>()
+            synchronized(detailsCalls) { detailsCalls[id] = (detailsCalls[id] ?: 0) + 1 }
+            Response.success(TmdbDetailsResponse(id = id, title = "Movie $id", overview = "Synopsis $id"))
+        }
+        coEvery { api.getMovieCredits(any(), any(), any()) } returns Response.success(TmdbCreditsResponse())
+        coEvery { api.getMovieImages(any(), any(), any()) } returns Response.success(TmdbImagesResponse())
+        coEvery { api.getMovieReleaseDates(any(), any()) } returns Response.success(TmdbMovieReleaseDatesResponse())
+        coEvery { api.getMovieVideos(any(), any(), any()) } returns Response.success(TmdbVideosResponse(id = 0))
+        fun calls(id: Int) = synchronized(detailsCalls) { detailsCalls[id] ?: 0 }
+
+        val service = TmdbMetadataService(api)
+        // One more title than the cache keeps, then three of them again: only the oldest entry
+        // was dropped, so only that title is requested from TMDB a second time.
+        for (id in 1..65) {
+            assertNotNull(service.fetchEnrichment(tmdbId = id.toString(), contentType = ContentType.MOVIE, language = "en"))
+        }
+        val before = listOf(1, 2, 65).associateWith(::calls)
+        service.fetchEnrichment(tmdbId = "65", contentType = ContentType.MOVIE, language = "en")
+        service.fetchEnrichment(tmdbId = "2", contentType = ContentType.MOVIE, language = "en")
+        service.fetchEnrichment(tmdbId = "1", contentType = ContentType.MOVIE, language = "en")
+
+        assertEquals(before.getValue(65), calls(65))
+        assertEquals(before.getValue(2), calls(2))
+        assertTrue(calls(1) > before.getValue(1))
+    }
+
     private data class MovieDiscoverCall(
         val sortBy: String?,
         val withCompanies: String?,

@@ -47,6 +47,19 @@ private val YOUTUBE_VIDEO_ID_REGEX = Regex("^[a-zA-Z0-9_-]{11}$")
 private const val TMDB_TALK_GENRE_ID = 10767
 private val TALK_SHOW_HOST_CHARACTER_REGEX = Regex("\\b(co-?)?host(s|ess)?\\b", RegexOption.IGNORE_CASE)
 
+// The in-memory caches keep only their most recently used entries, so a long session does not
+// hold on to every title, person and page it has shown.
+private const val TMDB_CACHE_MAX_ENTRIES = 64
+// For results that each hold hundreds of items: a person's credits, a company or network page.
+private const val TMDB_LARGE_CACHE_MAX_ENTRIES = 16
+
+/** A thread-safe map that keeps its [maxEntries] most recently used entries. */
+private fun <K, V> lruCache(maxEntries: Int): MutableMap<K, V> =
+    java.util.Collections.synchronizedMap(object : LinkedHashMap<K, V>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, V>?): Boolean =
+            size > maxEntries
+    })
+
 @Singleton
 class TmdbMetadataService(
     private val tmdbApi: TmdbApi,
@@ -56,20 +69,22 @@ class TmdbMetadataService(
     constructor(tmdbApi: TmdbApi) : this(tmdbApi, Dispatchers.IO)
 
     // In-memory caches
-    private val enrichmentCache = ConcurrentHashMap<String, TmdbEnrichment>()
-    private val episodeCache = ConcurrentHashMap<String, Map<Pair<Int, Int>, TmdbEpisodeEnrichment>>()
+    private val enrichmentCache = lruCache<String, TmdbEnrichment>(TMDB_CACHE_MAX_ENTRIES)
+    private val episodeCache = lruCache<String, Map<Pair<Int, Int>, TmdbEpisodeEnrichment>>(TMDB_CACHE_MAX_ENTRIES)
     private val enrichmentInFlight = ConcurrentHashMap<String, CompletableDeferred<TmdbEnrichment?>>()
     private val episodeInFlight = ConcurrentHashMap<String, CompletableDeferred<Map<Pair<Int, Int>, TmdbEpisodeEnrichment>>>()
-    private val personCache = ConcurrentHashMap<String, PersonDetail>()
-    private val moreLikeThisCache = ConcurrentHashMap<String, List<MetaPreview>>()
-    private val entityHeaderCache = ConcurrentHashMap<String, TmdbEntityHeader>()
-    private val entityRailCache = ConcurrentHashMap<String, List<MetaPreview>>()
-    private val entityBrowseCache = ConcurrentHashMap<String, TmdbEntityBrowseData>()
+    private val personCache = lruCache<String, PersonDetail>(TMDB_LARGE_CACHE_MAX_ENTRIES)
+    private val moreLikeThisCache = lruCache<String, List<MetaPreview>>(TMDB_CACHE_MAX_ENTRIES)
+    private val entityHeaderCache = lruCache<String, TmdbEntityHeader>(TMDB_CACHE_MAX_ENTRIES)
+    private val entityRailCache = lruCache<String, List<MetaPreview>>(TMDB_CACHE_MAX_ENTRIES)
+    private val entityBrowseCache = lruCache<String, TmdbEntityBrowseData>(TMDB_LARGE_CACHE_MAX_ENTRIES)
 
     /** The original title from an enrichment that is already in memory; TMDB is not asked. */
     fun cachedOriginalTitle(tmdbId: String, contentType: ContentType): String? {
         val prefix = "$tmdbId:${contentType.name}:"
-        return enrichmentCache.entries.firstOrNull { it.key.startsWith(prefix) }?.value?.originalTitle
+        return synchronized(enrichmentCache) {
+            enrichmentCache.entries.firstOrNull { it.key.startsWith(prefix) }?.value?.originalTitle
+        }
     }
 
     suspend fun fetchEnrichment(
@@ -786,7 +801,7 @@ class TmdbMetadataService(
         }
     }
 
-    private val collectionCache = ConcurrentHashMap<String, TmdbMovieCollection>()
+    private val collectionCache = lruCache<String, TmdbMovieCollection>(TMDB_CACHE_MAX_ENTRIES)
 
     suspend fun fetchMovieCollection(
         collectionId: Int,
